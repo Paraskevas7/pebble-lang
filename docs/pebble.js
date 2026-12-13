@@ -343,22 +343,21 @@ function parse(source) {
 module.exports = { parse };
 
   };
-  defs["interpreter"] = function (module, exports, require) {
+  defs["runtime"] = function (module, exports, require) {
 'use strict';
-const { PebbleError } = require('./errors');
-const { parse } = require('./parser');
-
-class BreakSignal {}
-class ContinueSignal {}
-class ReturnSignal { constructor(value) { this.value = value; } }
+// Values and operations shared by the tree-walking interpreter and the bytecode VM,
+// so both engines give exactly the same results and error messages.
 
 class PFunction {
+  // body is whatever the engine needs to run the function (a syntax node or a compiled proto).
   constructor(name, params, body, closure) { this.name = name; this.params = params; this.body = body; this.closure = closure; }
 }
+
 class Builtin {
   constructor(name, arity, fn) { this.name = name; this.arity = arity; this.fn = fn; } // arity: number or [min, max]
 }
 
+/** A scope: a map of variables plus a link to the enclosing scope. */
 class Env {
   constructor(parent = null) { this.vars = new Map(); this.parent = parent; }
   find(name) { for (let e = this; e; e = e.parent) if (e.vars.has(name)) return e; return null; }
@@ -387,8 +386,127 @@ function equal(a, b) {
 
 const truthy = (v) => v !== false && v !== null;
 
+/** Applies a binary operator. `err(message)` must return the error to throw. */
+function applyBinary(op, a, b, err) {
+  if (op === '==') return equal(a, b);
+  if (op === '!=') return !equal(a, b);
+  if (op === '+') {
+    if (typeof a === 'number' && typeof b === 'number') return a + b;
+    if (Array.isArray(a) && Array.isArray(b)) return a.concat(b);
+    if (typeof a === 'string' || typeof b === 'string') return show(a) + show(b);
+    throw err(`cannot add ${typeOf(a)} and ${typeOf(b)}`);
+  }
+  if (op === '<' || op === '<=' || op === '>' || op === '>=') {
+    const ok = (typeof a === 'number' && typeof b === 'number') || (typeof a === 'string' && typeof b === 'string');
+    if (!ok) throw err(`cannot compare ${typeOf(a)} with ${typeOf(b)}`);
+    return op === '<' ? a < b : op === '<=' ? a <= b : op === '>' ? a > b : a >= b;
+  }
+  if (typeof a !== 'number' || typeof b !== 'number') throw err(`'${op}' needs two numbers but got ${typeOf(a)} and ${typeOf(b)}`);
+  if (op === '-') return a - b;
+  if (op === '*') return a * b;
+  if ((op === '/' || op === '%') && b === 0) throw err('division by zero');
+  return op === '/' ? a / b : a % b;
+}
+
+/** Checks that obj[idx] is a valid read. `err(message)` must return the error to throw. */
+function checkIndex(obj, idx, err) {
+  if (!Array.isArray(obj) && typeof obj !== 'string') throw err(`cannot index into ${typeOf(obj)}`);
+  if (typeof idx !== 'number' || !Number.isInteger(idx)) throw err('an index must be a whole number');
+  if (idx < 0 || idx >= obj.length) throw err(`index ${idx} is out of range (length ${obj.length})`);
+}
+
+/** Returns an error message if the argument count does not fit the builtin, otherwise null. */
+function builtinArityError(f, argc) {
+  const [min, max] = Array.isArray(f.arity) ? f.arity : [f.arity, f.arity];
+  if (argc >= min && argc <= max) return null;
+  const want = min === max ? min : `${min} to ${max === Infinity ? 'any number of' : max}`;
+  return `${f.name} expects ${want} argument(s) but got ${argc}`;
+}
+
+module.exports = { PFunction, Builtin, Env, typeOf, show, equal, truthy, applyBinary, checkIndex, builtinArityError };
+
+  };
+  defs["builtins"] = function (module, exports, require) {
+'use strict';
+const { Builtin, typeOf, show } = require('./runtime');
+
 /**
- * Walks the syntax tree and runs it.
+ * The built-in functions, shared by both engines.
+ * out(text) receives printed output; err(message, node) builds the error to throw,
+ * where node has the line and column to report.
+ * Returns a Map from name to Builtin.
+ */
+function makeBuiltins(out, err) {
+  const table = new Map();
+  const def = (name, arity, fn) => table.set(name, new Builtin(name, arity, fn));
+  const needNum = (v, who, node) => { if (typeof v !== 'number') throw err(`${who} needs a number but got ${typeOf(v)}`, node); return v; };
+  const needList = (v, who, node) => { if (!Array.isArray(v)) throw err(`${who} needs a list but got ${typeOf(v)}`, node); return v; };
+  const needStr = (v, who, node) => { if (typeof v !== 'string') throw err(`${who} needs a string but got ${typeOf(v)}`, node); return v; };
+
+  def('print', [0, Infinity], (a) => { out(a.map((x) => show(x)).join(' ') + '\n'); return null; });
+  def('len', 1, ([x], n) => {
+    if (typeof x === 'string' || Array.isArray(x)) return x.length;
+    throw err(`len needs a string or list but got ${typeOf(x)}`, n);
+  });
+  def('type', 1, ([x]) => typeOf(x));
+  def('str', 1, ([x]) => show(x));
+  def('num', 1, ([x], n) => {
+    if (typeof x === 'number') return x;
+    const v = typeof x === 'string' && x.trim() !== '' ? Number(x) : NaN;
+    if (Number.isNaN(v)) throw err(`cannot turn ${show(x, true)} into a number`, n);
+    return v;
+  });
+  def('range', [1, 2], (a, n) => {
+    const lo = a.length === 2 ? needNum(a[0], 'range', n) : 0;
+    const hi = needNum(a[a.length - 1], 'range', n);
+    if (hi - lo > 1000000) throw err('range is too large (max 1,000,000 items)', n);
+    const items = [];
+    for (let i = lo; i < hi; i++) items.push(i);
+    return items;
+  });
+  def('push', 2, ([l, x], n) => { needList(l, 'push', n).push(x); return l; });
+  def('pop', 1, ([l], n) => {
+    if (!needList(l, 'pop', n).length) throw err('cannot pop from an empty list', n);
+    return l.pop();
+  });
+  def('sort', 1, ([l], n) => {
+    needList(l, 'sort', n);
+    if (l.every((x) => typeof x === 'number')) return [...l].sort((a, b) => a - b);
+    if (l.every((x) => typeof x === 'string')) return [...l].sort();
+    throw err('sort needs a list of only numbers or only strings', n);
+  });
+  def('reverse', 1, ([l], n) => [...needList(l, 'reverse', n)].reverse());
+  def('join', 2, ([l, sep], n) => needList(l, 'join', n).map((x) => show(x)).join(needStr(sep, 'join', n)));
+  def('split', 2, ([s, sep], n) => needStr(s, 'split', n).split(needStr(sep, 'split', n)));
+  def('upper', 1, ([s], n) => needStr(s, 'upper', n).toUpperCase());
+  def('lower', 1, ([s], n) => needStr(s, 'lower', n).toLowerCase());
+  def('abs', 1, ([x], n) => Math.abs(needNum(x, 'abs', n)));
+  def('floor', 1, ([x], n) => Math.floor(needNum(x, 'floor', n)));
+  def('sqrt', 1, ([x], n) => {
+    if (needNum(x, 'sqrt', n) < 0) throw err('sqrt of a negative number', n);
+    return Math.sqrt(x);
+  });
+  def('min', [1, Infinity], (a, n) => Math.min(...a.map((x) => needNum(x, 'min', n))));
+  def('max', [1, Infinity], (a, n) => Math.max(...a.map((x) => needNum(x, 'max', n))));
+  return table;
+}
+
+module.exports = { makeBuiltins };
+
+  };
+  defs["interpreter"] = function (module, exports, require) {
+'use strict';
+const { PebbleError } = require('./errors');
+const { parse } = require('./parser');
+const { PFunction, Env, typeOf, show, truthy, applyBinary, checkIndex, builtinArityError, Builtin } = require('./runtime');
+const { makeBuiltins } = require('./builtins');
+
+class BreakSignal {}
+class ContinueSignal {}
+class ReturnSignal { constructor(value) { this.value = value; } }
+
+/**
+ * Walks the syntax tree and runs it. This is the reference engine: the bytecode VM must match it.
  * options: out(text) receives printed output; maxSteps stops runaway loops; maxDepth limits recursion.
  */
 class Interpreter {
@@ -396,66 +514,13 @@ class Interpreter {
     this.out = out; this.maxSteps = maxSteps; this.maxDepth = maxDepth;
     this.steps = 0; this.depth = 0;
     this.globals = new Env();
-    this.installBuiltins();
+    for (const [name, fn] of makeBuiltins(out, (msg, node) => this.err(msg, node))) this.globals.vars.set(name, fn);
   }
 
   err(msg, node) { return new PebbleError(msg, node.line, node.col, 'RuntimeError'); }
 
   tick(node) {
     if (++this.steps > this.maxSteps) throw this.err('the program ran too long (step limit reached)', node);
-  }
-
-  installBuiltins() {
-    const def = (name, arity, fn) => this.globals.vars.set(name, new Builtin(name, arity, fn));
-    const needNum = (v, who, node) => { if (typeof v !== 'number') throw this.err(`${who} needs a number but got ${typeOf(v)}`, node); return v; };
-    const needList = (v, who, node) => { if (!Array.isArray(v)) throw this.err(`${who} needs a list but got ${typeOf(v)}`, node); return v; };
-    const needStr = (v, who, node) => { if (typeof v !== 'string') throw this.err(`${who} needs a string but got ${typeOf(v)}`, node); return v; };
-
-    def('print', [0, Infinity], (a) => { this.out(a.map((x) => show(x)).join(' ') + '\n'); return null; });
-    def('len', 1, ([x], n) => {
-      if (typeof x === 'string' || Array.isArray(x)) return x.length;
-      throw this.err(`len needs a string or list but got ${typeOf(x)}`, n);
-    });
-    def('type', 1, ([x]) => typeOf(x));
-    def('str', 1, ([x]) => show(x));
-    def('num', 1, ([x], n) => {
-      if (typeof x === 'number') return x;
-      const v = typeof x === 'string' && x.trim() !== '' ? Number(x) : NaN;
-      if (Number.isNaN(v)) throw this.err(`cannot turn ${show(x, true)} into a number`, n);
-      return v;
-    });
-    def('range', [1, 2], (a, n) => {
-      const lo = a.length === 2 ? needNum(a[0], 'range', n) : 0;
-      const hi = needNum(a[a.length - 1], 'range', n);
-      if (hi - lo > 1000000) throw this.err('range is too large (max 1,000,000 items)', n);
-      const out = [];
-      for (let i = lo; i < hi; i++) out.push(i);
-      return out;
-    });
-    def('push', 2, ([l, x], n) => { needList(l, 'push', n).push(x); return l; });
-    def('pop', 1, ([l], n) => {
-      if (!needList(l, 'pop', n).length) throw this.err('cannot pop from an empty list', n);
-      return l.pop();
-    });
-    def('sort', 1, ([l], n) => {
-      needList(l, 'sort', n);
-      if (l.every((x) => typeof x === 'number')) return [...l].sort((a, b) => a - b);
-      if (l.every((x) => typeof x === 'string')) return [...l].sort();
-      throw this.err('sort needs a list of only numbers or only strings', n);
-    });
-    def('reverse', 1, ([l], n) => [...needList(l, 'reverse', n)].reverse());
-    def('join', 2, ([l, sep], n) => needList(l, 'join', n).map((x) => show(x)).join(needStr(sep, 'join', n)));
-    def('split', 2, ([s, sep], n) => needStr(s, 'split', n).split(needStr(sep, 'split', n)));
-    def('upper', 1, ([s], n) => needStr(s, 'upper', n).toUpperCase());
-    def('lower', 1, ([s], n) => needStr(s, 'lower', n).toLowerCase());
-    def('abs', 1, ([x], n) => Math.abs(needNum(x, 'abs', n)));
-    def('floor', 1, ([x], n) => Math.floor(needNum(x, 'floor', n)));
-    def('sqrt', 1, ([x], n) => {
-      if (needNum(x, 'sqrt', n) < 0) throw this.err('sqrt of a negative number', n);
-      return Math.sqrt(x);
-    });
-    def('min', [1, Infinity], (a, n) => Math.min(...a.map((x) => needNum(x, 'min', n))));
-    def('max', [1, Infinity], (a, n) => Math.max(...a.map((x) => needNum(x, 'max', n))));
   }
 
   run(source) {
@@ -538,43 +603,20 @@ class Interpreter {
         if (n.op === 'and') return truthy(l) ? this.eval(n.right, env) : l;
         return truthy(l) ? l : this.eval(n.right, env);
       }
-      case 'Binary': return this.binary(n, this.eval(n.left, env), this.eval(n.right, env));
+      case 'Binary': {
+        const a = this.eval(n.left, env), b = this.eval(n.right, env);
+        return applyBinary(n.op, a, b, (msg) => this.err(msg, n));
+      }
       case 'Assign': return this.assign(n, env);
-      case 'Index': return this.getIndex(n, this.eval(n.obj, env), this.eval(n.index, env));
+      case 'Index': {
+        const obj = this.eval(n.obj, env), idx = this.eval(n.index, env);
+        checkIndex(obj, idx, (msg) => this.err(msg, n));
+        return obj[idx];
+      }
       case 'Call': return this.call(n, env);
       default: throw this.err(`unknown expression ${n.type}`, n);
     }
   }
-
-  binary(n, a, b) {
-    const op = n.op;
-    if (op === '==') return equal(a, b);
-    if (op === '!=') return !equal(a, b);
-    if (op === '+') {
-      if (typeof a === 'number' && typeof b === 'number') return a + b;
-      if (Array.isArray(a) && Array.isArray(b)) return a.concat(b);
-      if (typeof a === 'string' || typeof b === 'string') return show(a) + show(b);
-      throw this.err(`cannot add ${typeOf(a)} and ${typeOf(b)}`, n);
-    }
-    if (op === '<' || op === '<=' || op === '>' || op === '>=') {
-      const ok = (typeof a === 'number' && typeof b === 'number') || (typeof a === 'string' && typeof b === 'string');
-      if (!ok) throw this.err(`cannot compare ${typeOf(a)} with ${typeOf(b)}`, n);
-      return op === '<' ? a < b : op === '<=' ? a <= b : op === '>' ? a > b : a >= b;
-    }
-    if (typeof a !== 'number' || typeof b !== 'number') throw this.err(`'${op}' needs two numbers but got ${typeOf(a)} and ${typeOf(b)}`, n);
-    if (op === '-') return a - b;
-    if (op === '*') return a * b;
-    if ((op === '/' || op === '%') && b === 0) throw this.err('division by zero', n);
-    return op === '/' ? a / b : a % b;
-  }
-
-  checkIndex(n, obj, idx) {
-    if (!Array.isArray(obj) && typeof obj !== 'string') throw this.err(`cannot index into ${typeOf(obj)}`, n);
-    if (typeof idx !== 'number' || !Number.isInteger(idx)) throw this.err('an index must be a whole number', n);
-    if (idx < 0 || idx >= obj.length) throw this.err(`index ${idx} is out of range (length ${obj.length})`, n);
-  }
-
-  getIndex(n, obj, idx) { this.checkIndex(n, obj, idx); return obj[idx]; }
 
   assign(n, env) {
     const t = n.target;
@@ -587,7 +629,7 @@ class Interpreter {
     }
     const obj = this.eval(t.obj, env), idx = this.eval(t.index, env);
     if (!Array.isArray(obj)) throw this.err(`cannot change items of ${typeOf(obj)}; only lists can be changed`, t);
-    this.checkIndex(t, obj, idx);
+    checkIndex(obj, idx, (msg) => this.err(msg, t));
     const v = this.eval(n.value, env);
     obj[idx] = v;
     return v;
@@ -597,10 +639,8 @@ class Interpreter {
     const f = this.eval(n.callee, env);
     const args = n.args.map((a) => this.eval(a, env));
     if (f instanceof Builtin) {
-      const [min, max] = Array.isArray(f.arity) ? f.arity : [f.arity, f.arity];
-      if (args.length < min || args.length > max) {
-        throw this.err(`${f.name} expects ${min === max ? min : `${min} to ${max === Infinity ? 'any number of' : max}`} argument(s) but got ${args.length}`, n);
-      }
+      const arityMsg = builtinArityError(f, args.length);
+      if (arityMsg) throw this.err(arityMsg, n);
       return f.fn(args, n);
     }
     if (!(f instanceof PFunction)) throw this.err(`cannot call ${typeOf(f)} (it is not a function)`, n);
@@ -625,14 +665,429 @@ class Interpreter {
 module.exports = { Interpreter, show };
 
   };
+  defs["compiler"] = function (module, exports, require) {
+'use strict';
+// Bytecode compiler: turns the syntax tree into a program for a stack machine (see src/vm.js).
+//
+// Each function becomes a FunctionProto: a flat list of instructions. Every instruction also records
+// the source position it came from, so runtime errors point at the right line and column.
+// Control flow (if, while, for, break, continue, and/or) becomes jumps, not exceptions.
+
+class FunctionProto {
+  constructor(name, params) {
+    this.name = name;
+    this.params = params;
+    this.code = []; // { op, arg }
+    this.pos = [];  // { line, col } for each instruction
+  }
+}
+
+/** Compiles one function body. `scopeDepth` counts the environments pushed at the current point. */
+class FunctionCompiler {
+  constructor(proto) {
+    this.proto = proto;
+    this.scopeDepth = 0;
+    this.loops = []; // innermost loop last
+  }
+
+  emit(op, arg, node) {
+    this.proto.code.push({ op, arg });
+    this.proto.pos.push({ line: node.line, col: node.col });
+    return this.proto.code.length - 1;
+  }
+
+  here() { return this.proto.code.length; }
+
+  patch(at, target) { this.proto.code[at].arg = target; }
+
+  /** Emits POP_ENV for every scope above `target`, without changing the compiler's own depth. */
+  unwindTo(target, node) {
+    for (let i = this.scopeDepth; i > target; i--) this.emit('POP_ENV', null, node);
+  }
+
+  statements(list) { for (const s of list) this.statement(s); }
+
+  block(stmts, node) {
+    this.emit('PUSH_ENV', null, node);
+    this.scopeDepth++;
+    this.statements(stmts);
+    this.scopeDepth--;
+    this.emit('POP_ENV', null, node);
+  }
+
+  statement(n) {
+    switch (n.type) {
+      case 'Let':
+        this.expression(n.init);
+        this.emit('DEFINE', n.name, n);
+        return;
+      case 'FnDecl':
+        this.closure(n);
+        this.emit('DEFINE', n.name, n);
+        return;
+      case 'ExprStmt':
+        this.expression(n.expr);
+        this.emit('POP', null, n);
+        return;
+      case 'Block':
+        this.block(n.body, n);
+        return;
+      case 'If': {
+        this.expression(n.cond);
+        const toElse = this.emit('JUMP_IF_FALSE', null, n.cond);
+        this.statement(n.then);
+        if (n.otherwise) {
+          const toEnd = this.emit('JUMP', null, n);
+          this.patch(toElse, this.here());
+          this.statement(n.otherwise);
+          this.patch(toEnd, this.here());
+        } else {
+          this.patch(toElse, this.here());
+        }
+        return;
+      }
+      case 'While': {
+        const top = this.here();
+        this.expression(n.cond);
+        const exit = this.emit('JUMP_IF_FALSE', null, n.cond);
+        const loop = { outer: this.scopeDepth, keep: this.scopeDepth, breaks: [], continues: [] };
+        this.loops.push(loop);
+        this.statement(n.body);
+        this.loops.pop();
+        this.emit('JUMP', top, n);
+        const end = this.here();
+        this.patch(exit, end);
+        loop.breaks.forEach((at) => this.patch(at, end));
+        loop.continues.forEach((at) => this.patch(at, top));
+        return;
+      }
+      case 'For': {
+        this.expression(n.iter);
+        this.emit('ITERATE', null, n.iter); // replaces the iterable with an iterator on the stack
+        const top = this.here();
+        const finished = this.emit('NEXT', null, n); // pushes the next item, or jumps when done
+        this.emit('PUSH_ENV', null, n);
+        this.scopeDepth++;
+        this.emit('DEFINE', n.name, n);
+        // break leaves the loop variable's scope; continue keeps it until the end of the iteration
+        const loop = { outer: this.scopeDepth - 1, keep: this.scopeDepth, breaks: [], continues: [] };
+        this.loops.push(loop);
+        this.statement(n.body);
+        this.loops.pop();
+        const next = this.here();
+        this.emit('POP_ENV', null, n);
+        this.scopeDepth--;
+        this.emit('JUMP', top, n);
+        const done = this.here();
+        this.emit('POP', null, n); // drop the iterator
+        this.patch(finished, done);
+        loop.breaks.forEach((at) => this.patch(at, done));
+        loop.continues.forEach((at) => this.patch(at, next));
+        return;
+      }
+      case 'Break':
+      case 'Continue': {
+        const loop = this.loops[this.loops.length - 1];
+        if (!loop) {
+          this.emit('FAIL', "'break' and 'continue' only work inside a loop", n);
+          return;
+        }
+        if (n.type === 'Break') {
+          this.unwindTo(loop.outer, n);
+          loop.breaks.push(this.emit('JUMP', null, n));
+        } else {
+          this.unwindTo(loop.keep, n);
+          loop.continues.push(this.emit('JUMP', null, n));
+        }
+        return;
+      }
+      case 'Return':
+        if (n.value) this.expression(n.value);
+        else this.emit('CONST', null, n);
+        this.emit('RETURN', null, n);
+        return;
+      default:
+        throw new Error(`unknown statement ${n.type}`);
+    }
+  }
+
+  expression(n) {
+    switch (n.type) {
+      case 'Num': case 'Str': case 'Bool':
+        this.emit('CONST', n.value, n);
+        return;
+      case 'Null':
+        this.emit('CONST', null, n);
+        return;
+      case 'List':
+        n.items.forEach((e) => this.expression(e));
+        this.emit('LIST', n.items.length, n);
+        return;
+      case 'Var':
+        this.emit('GET', n.name, n);
+        return;
+      case 'FnExpr':
+        this.closure(n);
+        return;
+      case 'Unary':
+        this.expression(n.arg);
+        this.emit(n.op === 'not' ? 'NOT' : 'NEGATE', null, n);
+        return;
+      case 'Logical': {
+        // and: if the left side is falsy it is the result; otherwise it is dropped and the right side is.
+        this.expression(n.left);
+        const skip = this.emit(n.op === 'and' ? 'JUMP_IF_FALSE_KEEP' : 'JUMP_IF_TRUE_KEEP', null, n);
+        this.emit('POP', null, n);
+        this.expression(n.right);
+        this.patch(skip, this.here());
+        return;
+      }
+      case 'Binary':
+        this.expression(n.left);
+        this.expression(n.right);
+        this.emit('BINARY', n.op, n);
+        return;
+      case 'Assign':
+        this.assignment(n);
+        return;
+      case 'Index':
+        this.expression(n.obj);
+        this.expression(n.index);
+        this.emit('INDEX', null, n);
+        return;
+      case 'Call':
+        this.expression(n.callee);
+        n.args.forEach((a) => this.expression(a));
+        this.emit('CALL', n.args.length, n);
+        return;
+      default:
+        throw new Error(`unknown expression ${n.type}`);
+    }
+  }
+
+  assignment(n) {
+    const t = n.target;
+    if (t.type === 'Var') {
+      this.emit('ASSERT_DEFINED', t.name, t); // checked before the value is computed, as the interpreter does
+      this.expression(n.value);
+      this.emit('SET', t.name, t);
+      return;
+    }
+    this.expression(t.obj);
+    this.expression(t.index);
+    this.emit('CHECK_LIST_SET', null, t);
+    this.expression(n.value);
+    this.emit('STORE_INDEX', null, t);
+  }
+
+  closure(n) {
+    const proto = new FunctionProto(n.name || null, n.params);
+    const inner = new FunctionCompiler(proto);
+    inner.statements(n.body.body); // a function's body runs directly in its own scope
+    inner.emit('CONST', null, n.body); // an implicit "return null" at the end
+    inner.emit('RETURN', null, n.body);
+    this.emit('CLOSURE', proto, n);
+  }
+}
+
+/** Compiles a parsed program. The result is the program's top-level function. */
+function compile(ast) {
+  const proto = new FunctionProto('<main>', []);
+  const c = new FunctionCompiler(proto);
+  c.statements(ast.body);
+  const end = { line: 0, col: 0 };
+  c.emit('CONST', null, end);
+  c.emit('RETURN', null, end);
+  return proto;
+}
+
+/** A readable listing of the bytecode, including nested functions. */
+function disassemble(proto) {
+  const lines = [];
+  const dump = (p) => {
+    lines.push(`== ${p.name || 'anonymous function'} (params: ${p.params.length ? p.params.join(', ') : 'none'})`);
+    p.code.forEach((ins, i) => {
+      const { line, col } = p.pos[i];
+      let arg = '';
+      if (ins.arg instanceof FunctionProto) arg = `<fn ${ins.arg.name || 'anonymous'}>`;
+      else if (ins.arg !== null && ins.arg !== undefined) arg = JSON.stringify(ins.arg);
+      lines.push(`  ${String(i).padStart(4)}  ${`${line}:${col}`.padEnd(7)} ${ins.op.padEnd(18)} ${arg}`.trimEnd());
+    });
+    for (const ins of p.code) {
+      if (ins.arg instanceof FunctionProto) { lines.push(''); dump(ins.arg); }
+    }
+  };
+  dump(proto);
+  return lines.join('\n');
+}
+
+module.exports = { compile, disassemble, FunctionProto };
+
+  };
+  defs["vm"] = function (module, exports, require) {
+'use strict';
+// The bytecode virtual machine: runs the programs produced by src/compiler.js.
+// It has an operand stack and a stack of call frames, and it must give the same results and
+// error messages as the tree-walking interpreter (test/vm.test.js checks this).
+const { PebbleError } = require('./errors');
+const { parse } = require('./parser');
+const { compile } = require('./compiler');
+const { PFunction, Builtin, Env, typeOf, truthy, applyBinary, checkIndex, builtinArityError } = require('./runtime');
+const { makeBuiltins } = require('./builtins');
+
+/** One active call: which code is running, where it is up to, its scope, and where its operands start. */
+class Frame {
+  constructor(proto, env, base) { this.proto = proto; this.ip = 0; this.env = env; this.base = base; }
+}
+
+class VM {
+  /** options: out(text) receives printed output; maxSteps stops runaway loops; maxDepth limits recursion. */
+  constructor({ out = () => {}, maxSteps = 2000000, maxDepth = 200 } = {}) {
+    this.out = out; this.maxSteps = maxSteps; this.maxDepth = maxDepth;
+    this.steps = 0;
+    this.globals = new Env();
+    for (const [name, fn] of makeBuiltins(out, (msg, node) => this.err(msg, node))) this.globals.vars.set(name, fn);
+  }
+
+  err(msg, pos) { return new PebbleError(msg, pos.line, pos.col, 'RuntimeError'); }
+
+  run(source) {
+    this.execute(compile(parse(source)));
+  }
+
+  execute(main) {
+    const stack = [];
+    const frames = [new Frame(main, this.globals, 0)];
+    const pop = () => stack.pop();
+    const top = () => stack[stack.length - 1];
+
+    while (frames.length > 0) {
+      const frame = frames[frames.length - 1];
+      const { op, arg } = frame.proto.code[frame.ip];
+      const pos = frame.proto.pos[frame.ip];
+      frame.ip++;
+      if (++this.steps > this.maxSteps) throw this.err('the program ran too long (step limit reached)', pos);
+
+      switch (op) {
+        case 'CONST': stack.push(arg); break;
+        case 'LIST': stack.push(stack.splice(stack.length - arg, arg)); break;
+        case 'GET': {
+          const e = frame.env.find(arg);
+          if (!e) throw this.err(`undefined variable '${arg}'`, pos);
+          stack.push(e.vars.get(arg));
+          break;
+        }
+        case 'DEFINE': {
+          if (frame.env.vars.has(arg)) throw this.err(`'${arg}' is already defined in this scope`, pos);
+          frame.env.vars.set(arg, pop());
+          break;
+        }
+        case 'ASSERT_DEFINED':
+          if (!frame.env.find(arg)) throw this.err(`undefined variable '${arg}' (declare it with let first)`, pos);
+          break;
+        case 'SET': {
+          const e = frame.env.find(arg);
+          if (!e) throw this.err(`undefined variable '${arg}' (declare it with let first)`, pos);
+          e.vars.set(arg, top()); // an assignment leaves its value on the stack
+          break;
+        }
+        case 'POP': pop(); break;
+        case 'PUSH_ENV': frame.env = new Env(frame.env); break;
+        case 'POP_ENV': frame.env = frame.env.parent; break;
+        case 'JUMP': frame.ip = arg; break;
+        case 'JUMP_IF_FALSE': if (!truthy(pop())) frame.ip = arg; break;
+        case 'JUMP_IF_FALSE_KEEP': if (!truthy(top())) frame.ip = arg; break;
+        case 'JUMP_IF_TRUE_KEEP': if (truthy(top())) frame.ip = arg; break;
+        case 'NOT': stack.push(!truthy(pop())); break;
+        case 'NEGATE': {
+          const v = pop();
+          if (typeof v !== 'number') throw this.err(`cannot negate ${typeOf(v)}`, pos);
+          stack.push(-v);
+          break;
+        }
+        case 'BINARY': {
+          const b = pop(), a = pop();
+          stack.push(applyBinary(arg, a, b, (msg) => this.err(msg, pos)));
+          break;
+        }
+        case 'INDEX': {
+          const idx = pop(), obj = pop();
+          checkIndex(obj, idx, (msg) => this.err(msg, pos));
+          stack.push(obj[idx]);
+          break;
+        }
+        case 'CHECK_LIST_SET': {
+          const obj = stack[stack.length - 2], idx = top();
+          if (!Array.isArray(obj)) throw this.err(`cannot change items of ${typeOf(obj)}; only lists can be changed`, pos);
+          checkIndex(obj, idx, (msg) => this.err(msg, pos));
+          break;
+        }
+        case 'STORE_INDEX': {
+          const v = pop(), idx = pop(), obj = pop();
+          obj[idx] = v;
+          stack.push(v);
+          break;
+        }
+        case 'CLOSURE': stack.push(new PFunction(arg.name, arg.params, arg, frame.env)); break;
+        case 'CALL': {
+          const args = stack.splice(stack.length - arg, arg);
+          const f = pop();
+          if (f instanceof Builtin) {
+            const msg = builtinArityError(f, args.length);
+            if (msg) throw this.err(msg, pos);
+            stack.push(f.fn(args, pos));
+            break;
+          }
+          if (!(f instanceof PFunction)) throw this.err(`cannot call ${typeOf(f)} (it is not a function)`, pos);
+          if (args.length !== f.params.length) {
+            throw this.err(`${f.name || 'function'} expects ${f.params.length} argument(s) but got ${args.length}`, pos);
+          }
+          if (frames.length - 1 >= this.maxDepth) throw this.err('too many nested calls (is a function calling itself forever?)', pos);
+          const env = new Env(f.closure);
+          f.params.forEach((name, i) => env.vars.set(name, args[i]));
+          frames.push(new Frame(f.body, env, stack.length));
+          break;
+        }
+        case 'ITERATE': {
+          const it = pop();
+          if (typeof it !== 'string' && !Array.isArray(it)) throw this.err(`can only loop over a list or string, not ${typeOf(it)}`, pos);
+          stack.push({ items: Array.from(it), next: 0 });
+          break;
+        }
+        case 'NEXT': {
+          const it = top();
+          if (it.next >= it.items.length) frame.ip = arg;
+          else stack.push(it.items[it.next++]);
+          break;
+        }
+        case 'RETURN': {
+          const value = pop();
+          const finished = frames.pop();
+          stack.length = finished.base; // discard anything the function left on the stack, such as loop iterators
+          if (frames.length === 0) return;
+          stack.push(value);
+          break;
+        }
+        case 'FAIL': throw this.err(arg, pos);
+        default: throw new Error(`unknown instruction ${op}`);
+      }
+    }
+  }
+}
+
+module.exports = { VM };
+
+  };
   defs["index"] = function (module, exports, require) {
 'use strict';
 const { tokenize } = require('./lexer');
 const { parse } = require('./parser');
 const { Interpreter, show } = require('./interpreter');
+const { compile, disassemble } = require('./compiler');
+const { VM } = require('./vm');
 const { PebbleError } = require('./errors');
 
-/** Run a program. Returns { output, error } where error is null or a PebbleError. */
+/** Run a program with the tree-walking interpreter. Returns { output, error, steps }. */
 function run(source, options = {}) {
   let output = '';
   const interp = new Interpreter({ ...options, out: (t) => { output += t; } });
@@ -645,7 +1100,20 @@ function run(source, options = {}) {
   }
 }
 
-module.exports = { tokenize, parse, run, show, PebbleError };
+/** Run a program on the bytecode VM. Same result shape as run(). */
+function runVM(source, options = {}) {
+  let output = '';
+  const vm = new VM({ ...options, out: (t) => { output += t; } });
+  try {
+    vm.run(source);
+    return { output, error: null, steps: vm.steps };
+  } catch (e) {
+    if (e instanceof PebbleError) return { output, error: e, steps: vm.steps };
+    throw e;
+  }
+}
+
+module.exports = { tokenize, parse, run, runVM, compile, disassemble, show, PebbleError };
 
   };
   global.Pebble = req("index");
